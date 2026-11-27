@@ -1,70 +1,69 @@
 # Release Process
 
-This document outlines the standard release process for the `synapto` workspace using [`cargo-release`](https://github.com/crate-ci/cargo-release). 
+This document defines the release workflow for the `synapto` workspace. Task definitions live in `justfile`; run `just` from the workspace root to list all available tasks.
 
 ## Prerequisites
 
-Before initiating a release, ensure you have the required tools installed and your environment is correctly configured.
+Before starting a release, confirm the following tools and configuration are ready:
 
-1. **Install `cargo-release`:**
-   ```bash
-   cargo install cargo-release
-   ```
+1. **Task runner and release tools:**
+   - [`just`](https://github.com/casey/just)
+   - [`release-plz`](https://github.com/release-plz/release-plz) (calculates and applies version bumps according to `release-plz.toml`)
+   - [`cargo-release`](https://github.com/crate-ci/cargo-release) (packages, publishes, tags, and pushes according to `release.toml`)
 
-2. **Crates.io Authentication:**
-   If you are publishing crates to crates.io, make sure you are authenticated.
+2. **Crates.io authentication:**
+   Authenticate Cargo with a crates.io API token:
    ```bash
    cargo login
    ```
-   *You will need a crates.io API token.*
 
-3. **Clean Working Tree:**
-   Ensure your git working directory is clean. Commit or stash any uncommitted changes.
-   ```bash
-   git status
-   ```
-   You should be on the `main` branch and fully synced with the remote repository.
+3. **Git state and commit signing:**
+   - Start from a clean working tree on `main`, synced with `origin`.
+   - Configure git commit signing, because `just release` passes `--sign-commit`.
 
 ## Release Steps
 
-`cargo-release` automates the process of bumping versions across the workspace, creating a release commit, tagging the repository, and publishing to crates.io.
+The workspace uses a two-stage release process: `just update` bumps crate versions locally, and `just release` publishes unpublished versions after those bumps are committed.
 
-### 1. Determine the Release Level
+### 1. Calculate and Apply Version Bumps
 
-Decide on the appropriate version bump based on Semantic Versioning (SemVer). Common levels include:
-- `patch`: Bug fixes and minor tweaks.
-- `minor`: New backwards-compatible features.
-- `major`: Breaking changes.
-- `release`: Strips pre-release identifiers (e.g., changing `0.1.0-dev.1` to `0.1.0`).
-- `rc` / `beta` / `alpha`: For pre-release builds.
-
-### 2. Perform a Dry Run (Recommended)
-
-Always run a dry run first to see what changes `cargo-release` will make. This step does not mutate the repository or publish crates.
+Run:
 
 ```bash
-cargo release <level>
+just update
 ```
-*Example: `cargo release minor`*
 
-Review the output carefully. Ensure that the versions of the workspace and all member crates are being bumped correctly and that no unexpected changes are listed.
+This task runs `pre-release-check` and then executes `release-plz update`. It inspects changes since the last published versions and updates `Cargo.toml` and `Cargo.lock` locally, keeping the `synapto-core` version group in `release-plz.toml` synchronized. It does not commit, tag, or publish.
 
-### 3. Execute the Release
+### 2. Review and Commit Version Bumps
 
-Once you have verified the dry run, execute the release by appending the `--execute` flag.
+Inspect the modified `Cargo.toml` and `Cargo.lock` files, then commit them with DCO sign-off:
 
 ```bash
-cargo release <level> --execute
+git add -u
+git commit -s -m "Bump workspace and crate versions"
 ```
 
-This command will automatically:
-1. Update `Cargo.toml` versions.
-2. Run `cargo check` and `cargo test`.
-3. Commit the changes.
-4. Publish the crates to crates.io.
-5. Tag the commit with the new version.
-6. Push the commit and the tag to the remote repository.
+`cargo-release` requires a clean git working tree, so you must commit the version bumps before running `just release`.
 
-### 4. Post-Release Verification
+### 3. Dry-Run the Release
 
-Verify the repository tags and crates.io pages to confirm the release is live.
+Run `just release` without `--execute` to preview the release plan:
+
+```bash
+just release
+```
+
+This runs `cargo release --unpublished --sign-commit` in dry-run mode. Confirm that only the newly bumped crates are selected and that verification succeeds. (If no crate has an unpublished version bump, `cargo release --unpublished` exits with `error: no packages selected`.)
+
+### 4. Execute the Release
+
+Publish the crates, create git tags, and push to `origin`:
+
+```bash
+just release --execute
+```
+
+### 5. Post-Release Verification
+
+Verify the new git tags in the repository and confirm the updated crate versions on crates.io.
