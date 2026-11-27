@@ -1,3 +1,7 @@
+[private]
+default:
+    @just --list --unsorted
+
 # Run scenario tests.
 # Usage:
 #   just test-scenarios                        (run all)
