@@ -171,7 +171,6 @@ impl RawLlmExecutor for GoogleLlmExecutor {
             && !resolved_tools.is_empty()
         {
             let mut tool_calls = Vec::with_capacity(resolved_tools.len());
-            let mut thought_signatures = Vec::new();
             for (call, _) in &resolved_tools {
                 let sigs = call
                     .provider_metadata
@@ -184,9 +183,6 @@ impl RawLlmExecutor for GoogleLlmExecutor {
                             call.fn_name, e
                         )
                     })?;
-                if let Some(ref signatures) = sigs {
-                    thought_signatures.extend(signatures.clone());
-                }
                 tool_calls.push(genai::chat::ToolCall {
                     call_id: call.call_id.0.clone(),
                     fn_name: call.fn_name.clone(),
@@ -194,12 +190,7 @@ impl RawLlmExecutor for GoogleLlmExecutor {
                     thought_signatures: sigs,
                 });
             }
-            chat_req = chat_req.append_message(
-                genai::chat::ChatMessage::assistant_tool_calls_with_thoughts(
-                    tool_calls,
-                    thought_signatures,
-                ),
-            );
+            chat_req = chat_req.append_message(genai::chat::ChatMessage::from(tool_calls));
 
             for (call, response) in resolved_tools {
                 chat_req = chat_req.append_message(genai::chat::ChatMessage::from(

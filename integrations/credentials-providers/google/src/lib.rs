@@ -6,7 +6,7 @@ use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use synapto_interface::credentials::{
-    CredentialsBuilder, PluggableCredentialsProvider, ProvideBearerToken,
+    BearerToken, CredentialsBuilder, PluggableCredentialsProvider, ProvideBearerToken,
 };
 use synapto_interface::secrets::Secret;
 use tokio::sync::RwLock;
@@ -101,7 +101,9 @@ struct TokenResponse {
 #[derive(Clone)]
 struct CachedToken {
     token: Secret<String>,
-    expires_at: std::time::Instant,
+    // Monotonic timestamp prevents clock skew during local cache expiration checks.
+    expires_at_instant: std::time::Instant,
+    expires_at: std::time::SystemTime,
 }
 
 #[derive(Serialize)]
@@ -284,7 +286,7 @@ impl ProvideBearerToken<GoogleCloudTarget> for GoogleCredentials {
     async fn resolve_bearer_token(
         &self,
         target: &GoogleCloudTarget,
-    ) -> Result<Secret<String>, String> {
+    ) -> Result<BearerToken, String> {
         let cache_key = (
             target.scopes.iter().cloned().collect::<BTreeSet<String>>(),
             target.subject.clone(),
@@ -294,9 +296,13 @@ impl ProvideBearerToken<GoogleCloudTarget> for GoogleCredentials {
         {
             let cache = self.token_cache.read().await;
             if let Some(entry) = cache.get(&cache_key)
-                && entry.expires_at > std::time::Instant::now() + std::time::Duration::from_secs(60)
+                && entry.expires_at_instant
+                    > std::time::Instant::now() + std::time::Duration::from_secs(60)
             {
-                return Ok(entry.token.clone());
+                return Ok(BearerToken::new(
+                    entry.token.clone(),
+                    Some(entry.expires_at),
+                ));
             }
         }
 
@@ -307,17 +313,21 @@ impl ProvideBearerToken<GoogleCloudTarget> for GoogleCredentials {
             self.fetch_token_via_ambient_metadata(target).await?
         };
 
+        let expires_at_instant = std::time::Instant::now() + ttl;
+        let expires_at = std::time::SystemTime::now() + ttl;
+
         // 3. Save into cache
         let mut cache = self.token_cache.write().await;
         cache.insert(
             cache_key,
             CachedToken {
                 token: token.clone(),
-                expires_at: std::time::Instant::now() + ttl,
+                expires_at_instant,
+                expires_at,
             },
         );
 
-        Ok(token)
+        Ok(BearerToken::new(token, Some(expires_at)))
     }
 }
 

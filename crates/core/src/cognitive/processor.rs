@@ -46,6 +46,14 @@ where
     fn on_cycle_finished(&mut self);
 }
 
+fn is_non_retryable_llm_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{:?}", err);
+    msg.contains("status: 400")
+        || msg.contains("INVALID_ARGUMENT")
+        || msg.contains("token count exceeds")
+        || msg.contains("context length")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn process_llm_output<Cmd, P>(
     new_messages: Vec<PeerInput>,
@@ -298,8 +306,21 @@ pub(super) async fn process_llm_output<Cmd, P>(
             }
         }
         Err(e) => {
-            tracing::error!("LLM Error: {:?}", e);
-            pending_user_messages.extend(new_messages);
+            if is_non_retryable_llm_error(&e) {
+                tracing::error!(
+                    "Non-retryable LLM Error (clearing pending messages to prevent turn lockup): {:?}",
+                    e
+                );
+                pending_user_messages.clear();
+            } else {
+                tracing::error!("LLM Error: {:?}", e);
+                pending_user_messages.extend(new_messages);
+                const MAX_PENDING_MESSAGES: usize = 16;
+                if pending_user_messages.len() > MAX_PENDING_MESSAGES {
+                    let excess = pending_user_messages.len() - MAX_PENDING_MESSAGES;
+                    pending_user_messages.drain(..excess);
+                }
+            }
         }
     }
 }

@@ -56,6 +56,45 @@ impl ActiveWorkingMemory {
     }
 }
 
+// Bounds prevent oversized tool outputs from exceeding LLM context limits across turns.
+const MAX_WORKING_MEMORY_ENTRY_BYTES: usize = 256 * 1024;
+const MAX_WORKING_MEMORY_TOTAL_BYTES: usize = 512 * 1024;
+
+fn entry_serialized_bytes(entry: &WorkingMemoryEntry) -> usize {
+    serde_json::to_vec(entry).map(|v| v.len()).unwrap_or(0)
+}
+
+fn bound_entry_output(mut entry: WorkingMemoryEntry) -> WorkingMemoryEntry {
+    let entry_bytes = entry_serialized_bytes(&entry);
+    if entry_bytes <= MAX_WORKING_MEMORY_ENTRY_BYTES {
+        return entry;
+    }
+
+    let serialized_output = serde_json::to_string(&entry.output).unwrap_or_default();
+    let original_bytes = serialized_output.len();
+    let max_preview_bytes = MAX_WORKING_MEMORY_ENTRY_BYTES / 2;
+    let mut end = serialized_output.len().min(max_preview_bytes);
+    while end > 0 && !serialized_output.is_char_boundary(end) {
+        end -= 1;
+    }
+    let preview = &serialized_output[..end];
+
+    tracing::warn!(
+        tool_name = %entry.tool_name,
+        original_bytes,
+        entry_bytes,
+        max_entry_bytes = MAX_WORKING_MEMORY_ENTRY_BYTES,
+        "Working memory entry exceeded maximum byte size; truncating output preview."
+    );
+
+    entry.output = serde_json::json!({
+        "truncated": true,
+        "original_bytes": original_bytes,
+        "preview": preview,
+    });
+    entry
+}
+
 #[derive(Clone)]
 pub(crate) struct WorkingMemoryStore {
     memory: Arc<RwLock<Vec<WorkingMemoryEntry>>>,
@@ -94,8 +133,35 @@ impl WorkingMemoryStore {
     }
 
     pub(crate) async fn append(&self, entry: WorkingMemoryEntry) {
+        let entry = bound_entry_output(entry);
         let mut mem = self.memory.write().await;
         mem.push(entry);
+
+        let mut total_bytes: usize = mem.iter().map(entry_serialized_bytes).sum();
+        while mem.len() > 1 && total_bytes > MAX_WORKING_MEMORY_TOTAL_BYTES {
+            let removed = mem.remove(0);
+            let removed_bytes = entry_serialized_bytes(&removed);
+            total_bytes = total_bytes.saturating_sub(removed_bytes);
+            tracing::warn!(
+                tool_name = %removed.tool_name,
+                removed_bytes,
+                remaining_entries = mem.len(),
+                max_total_bytes = MAX_WORKING_MEMORY_TOTAL_BYTES,
+                "Working memory exceeded maximum total byte budget; evicted oldest entry."
+            );
+        }
+
+        log_working_memory_to_rerun(&mem);
+        self.change_tx.send_replace(());
+    }
+
+    pub(crate) async fn rollback_tail(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut mem = self.memory.write().await;
+        let new_len = mem.len().saturating_sub(count);
+        mem.truncate(new_len);
         log_working_memory_to_rerun(&mem);
         self.change_tx.send_replace(());
     }
@@ -269,5 +335,88 @@ mod tests {
         assert_eq!(ctx_next[0].tool_name, "mock_lookup_key");
         assert_eq!(ctx_next[1].tool_name, "mock_slow_lookup_key");
         assert_eq!(ctx_next[2].tool_name, "mock_slow_read");
+    }
+
+    #[tokio::test]
+    async fn test_working_memory_bounds_oversized_entry_output() {
+        let store = WorkingMemoryStore::new();
+        let oversized = "é".repeat(200 * 1024);
+
+        store
+            .append(WorkingMemoryEntry {
+                tool_name: "oversized_tool".to_string(),
+                arguments: json!({"query": "big"}),
+                output: json!({"data": oversized}),
+                state: WorkingMemoryState::Original,
+            })
+            .await;
+
+        let memory = store.get().await;
+        assert_eq!(memory.len(), 1);
+        let entry = &memory[0];
+        assert!(entry_serialized_bytes(entry) <= MAX_WORKING_MEMORY_ENTRY_BYTES);
+        assert_eq!(entry.output.get("truncated"), Some(&json!(true)));
+        assert!(
+            entry
+                .output
+                .get("original_bytes")
+                .and_then(|v| v.as_u64())
+                .is_some()
+        );
+        assert!(
+            entry
+                .output
+                .get("preview")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_working_memory_evicts_oldest_fifo_when_total_exceeds_limit() {
+        let store = WorkingMemoryStore::new();
+        let payload = "x".repeat(200 * 1024);
+
+        for name in ["t1", "t2", "t3", "t4"] {
+            store
+                .append(WorkingMemoryEntry {
+                    tool_name: name.to_string(),
+                    arguments: json!({}),
+                    output: json!(payload),
+                    state: WorkingMemoryState::Original,
+                })
+                .await;
+        }
+
+        let memory = store.get().await;
+        let total_bytes: usize = memory.iter().map(entry_serialized_bytes).sum();
+        assert!(total_bytes <= MAX_WORKING_MEMORY_TOTAL_BYTES);
+        let names: Vec<&str> = memory.iter().map(|e| e.tool_name.as_str()).collect();
+        assert_eq!(names, vec!["t3", "t4"]);
+    }
+
+    #[tokio::test]
+    async fn test_working_memory_rollback_tail() {
+        let store = WorkingMemoryStore::new();
+
+        for name in ["a", "b", "c"] {
+            store
+                .append(WorkingMemoryEntry {
+                    tool_name: name.to_string(),
+                    arguments: json!({}),
+                    output: json!({"ok": true}),
+                    state: WorkingMemoryState::Original,
+                })
+                .await;
+        }
+
+        store.rollback_tail(2).await;
+        let memory = store.get().await;
+        assert_eq!(memory.len(), 1);
+        assert_eq!(memory[0].tool_name, "a");
+
+        store.rollback_tail(5).await;
+        let memory_empty = store.get().await;
+        assert!(memory_empty.is_empty());
     }
 }

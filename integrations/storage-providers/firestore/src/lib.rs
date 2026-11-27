@@ -39,6 +39,20 @@ impl FirestoreStorage {
     }
 }
 
+fn compute_gcloud_token_expiry(
+    expires_at: Option<std::time::SystemTime>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    match expires_at {
+        // gcloud_sdk refreshes tokens 15s before Token.expiry, while GoogleCredentials refreshes
+        // cached tokens 60s before actual expiry. Subtracting 30s triggers gcloud_sdk refresh
+        // at 45s remaining, inside GoogleCredentials' 60s window, so it does not re-stamp a
+        // stale cached token.
+        Some(ts) => chrono::DateTime::<chrono::Utc>::from(ts) - chrono::Duration::seconds(30),
+        None => now + chrono::Duration::seconds(30),
+    }
+}
+
 #[async_trait]
 impl StorageConnection for FirestoreStorage {
     type Config = FirestoreConfig;
@@ -65,7 +79,7 @@ impl StorageConnection for FirestoreStorage {
                             tokio::spawn(
                                 async move { credentials.resolve_bearer_token(&target).await },
                             );
-                        let token_secret = join_handle
+                        let bearer = join_handle
                             .await
                             .map_err(|e| {
                                 gcloud_sdk::error::Error::from(
@@ -79,11 +93,13 @@ impl StorageConnection for FirestoreStorage {
                                     gcloud_sdk::error::ErrorKind::ExternalCredsSourceError(e),
                                 )
                             })?;
-                        let token_str = token_secret.expose_secret();
+                        let token_str = bearer.expose_secret();
+                        let expiry =
+                            compute_gcloud_token_expiry(bearer.expires_at, chrono::Utc::now());
                         Ok(gcloud_sdk::Token::new(
                             "Bearer".to_string(),
                             gcloud_sdk::SecretValue::from(token_str.as_str()),
-                            chrono::Utc::now() + chrono::Duration::minutes(55),
+                            expiry,
                         ))
                     })
                 });
@@ -468,5 +484,29 @@ impl VectorStore for FirestoreStorage {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_gcloud_token_expiry_with_timestamp() {
+        let now = chrono::Utc::now();
+        let real_expiry_sys =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let real_expiry_dt = chrono::DateTime::<chrono::Utc>::from(real_expiry_sys);
+
+        let computed = compute_gcloud_token_expiry(Some(real_expiry_sys), now);
+        assert_eq!(computed, real_expiry_dt - chrono::Duration::seconds(30));
+    }
+
+    #[test]
+    fn test_compute_gcloud_token_expiry_without_timestamp() {
+        let now = chrono::Utc::now();
+
+        let computed = compute_gcloud_token_expiry(None, now);
+        assert_eq!(computed, now + chrono::Duration::seconds(30));
     }
 }

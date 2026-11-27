@@ -176,6 +176,21 @@ async fn run_v1(
             }
         };
 
+        // Wait for audio before resolving an OAuth token so idle voice sessions longer than
+        // 60 minutes do not capture an expired token before streaming starts.
+        if pending_audio.is_empty() {
+            loop {
+                match audio_rx.recv().await {
+                    Some(InputVoiceAudio::Voice(audio)) => {
+                        pending_audio.push(audio);
+                        break;
+                    }
+                    Some(_) => {}
+                    None => return,
+                }
+            }
+        }
+
         let token_str = match credentials.resolve_bearer_token(&target).await {
             Ok(t) => t.expose_secret().clone(),
             Err(e) => {
@@ -199,19 +214,6 @@ async fn run_v1(
                 );
                 Ok(req)
             });
-
-        if pending_audio.is_empty() {
-            loop {
-                match audio_rx.recv().await {
-                    Some(InputVoiceAudio::Voice(audio)) => {
-                        pending_audio.push(audio);
-                        break;
-                    }
-                    Some(_) => {}
-                    None => return,
-                }
-            }
-        }
 
         let base_index = pending_audio.first().map(|v| v.index).unwrap_or(0);
         let (is_pending_tx, is_pending_rx) = watch::channel(true);
@@ -457,6 +459,21 @@ async fn run_v2(
             }
         };
 
+        // Wait for audio before resolving an OAuth token so idle voice sessions longer than
+        // 60 minutes do not capture an expired OAuth token before streaming starts.
+        if pending_audio.is_empty() {
+            loop {
+                match audio_rx.recv().await {
+                    Some(InputVoiceAudio::Voice(audio)) => {
+                        pending_audio.push(audio);
+                        break;
+                    }
+                    Some(_) => {}
+                    None => return,
+                }
+            }
+        }
+
         let token_str = match credentials.resolve_bearer_token(&target).await {
             Ok(t) => t.expose_secret().clone(),
             Err(e) => {
@@ -480,19 +497,6 @@ async fn run_v2(
                 );
                 Ok(req)
             });
-
-        if pending_audio.is_empty() {
-            loop {
-                match audio_rx.recv().await {
-                    Some(InputVoiceAudio::Voice(audio)) => {
-                        pending_audio.push(audio);
-                        break;
-                    }
-                    Some(_) => {}
-                    None => return,
-                }
-            }
-        }
 
         let base_index = pending_audio.first().map(|v| v.index).unwrap_or(0);
         let (is_pending_tx, is_pending_rx) = watch::channel(true);

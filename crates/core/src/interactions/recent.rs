@@ -165,6 +165,11 @@ async fn wait_for_any_rollout(
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct LastSentTimestampRecord {
+    timestamp: Timestamp,
+}
+
 #[instrument(skip_all, fields(subsystem))]
 pub(super) async fn interaction_memory_task<
     S: synapto_interface::storage::KeyValueStore + synapto_interface::storage::RecordStore,
@@ -192,17 +197,23 @@ pub(super) async fn interaction_memory_task<
 
     interaction_memory_tx.send_replace(interaction_memory.clone());
 
-    let mut last_sent_timestamp: Option<Timestamp> = if let Ok(Some(ts)) = storage
-        .get::<Timestamp>("memory", "last_sent_timestamp")
-        .await
-    {
-        Some(ts)
-    } else {
-        // Fallback for backward compatibility
+    let fallback_timestamp = || {
         if interaction_memory.len() > 8 {
             Some(interaction_memory.0[interaction_memory.len() - 8 - 1].timestamp)
         } else {
             None
+        }
+    };
+
+    let mut last_sent_timestamp: Option<Timestamp> = match storage
+        .get::<LastSentTimestampRecord>("memory", "last_sent_timestamp")
+        .await
+    {
+        Ok(Some(rec)) => Some(rec.timestamp),
+        Ok(None) => fallback_timestamp(),
+        Err(e) => {
+            tracing::error!("Failed to load last_sent_timestamp: {:?}", e);
+            fallback_timestamp()
         }
     };
 
@@ -358,15 +369,41 @@ pub(super) async fn interaction_memory_task<
                     .ok();
             }
 
-            if did_dispatch {
-                match storage
-                    .set("memory", "last_sent_timestamp", last_sent_timestamp)
+            if did_dispatch
+                && let Some(ts) = last_sent_timestamp
+                && let Err(e) = storage
+                    .set(
+                        "memory",
+                        "last_sent_timestamp",
+                        LastSentTimestampRecord { timestamp: ts },
+                    )
                     .await
-                {
-                    Ok(_) => {}
-                    Err(e) => tracing::error!("Failed to save last_sent_timestamp: {:?}", e),
-                }
+            {
+                tracing::error!("Failed to save last_sent_timestamp: {:?}", e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_sent_timestamp_record_serializes_to_json_object() {
+        let record = LastSentTimestampRecord {
+            timestamp: Timestamp(1_700_000_000_000),
+        };
+        let value = serde_json::to_value(&record)
+            .unwrap_or_else(|e| panic!("Failed to serialize LastSentTimestampRecord: {}", e));
+        assert!(matches!(value, serde_json::Value::Object(_)));
+        let obj = value
+            .as_object()
+            .unwrap_or_else(|| panic!("Expected serialized value to be a JSON object"));
+        assert!(obj.contains_key("timestamp"));
+        assert_eq!(
+            obj.get("timestamp"),
+            Some(&serde_json::json!(1_700_000_000_000_i64))
+        );
     }
 }

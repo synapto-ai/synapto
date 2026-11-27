@@ -9,10 +9,36 @@ use crate::secrets::Secret;
 /// Domain marker trait for credential target descriptors.
 pub trait CredentialTarget: Send + Sync + 'static {}
 
+/// Scoped bearer token with optional wall-clock expiration timestamp.
+#[derive(Clone)]
+pub struct BearerToken {
+    pub token: Secret<String>,
+    pub expires_at: Option<std::time::SystemTime>,
+}
+
+impl std::fmt::Debug for BearerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BearerToken")
+            .field("token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl BearerToken {
+    pub fn new(token: Secret<String>, expires_at: Option<std::time::SystemTime>) -> Self {
+        Self { token, expires_at }
+    }
+
+    pub fn expose_secret(&self) -> &String {
+        self.token.expose_secret()
+    }
+}
+
 /// Capability trait for scoped bearer tokens (e.g. Google Cloud, AWS STS, Azure AD, OAuth2).
 #[async_trait]
 pub trait ProvideBearerToken<Target: CredentialTarget>: Send + Sync + 'static {
-    async fn resolve_bearer_token(&self, target: &Target) -> Result<Secret<String>, String>;
+    async fn resolve_bearer_token(&self, target: &Target) -> Result<BearerToken, String>;
 }
 
 /// Capability trait for API keys (e.g. Speechmatics, OpenAI, Anthropic, ElevenLabs).
@@ -33,7 +59,7 @@ trait ErasedBearerResolver: Send + Sync + 'static {
     async fn resolve_erased(
         &self,
         target: &(dyn std::any::Any + Send + Sync),
-    ) -> Result<Secret<String>, String>;
+    ) -> Result<BearerToken, String>;
 }
 
 struct TypedBearerResolver<Target, P> {
@@ -48,7 +74,7 @@ impl<Target: CredentialTarget, P: ProvideBearerToken<Target>> ErasedBearerResolv
     async fn resolve_erased(
         &self,
         target: &(dyn std::any::Any + Send + Sync),
-    ) -> Result<Secret<String>, String> {
+    ) -> Result<BearerToken, String> {
         let typed_target = target.downcast_ref::<Target>().ok_or_else(|| {
             format!(
                 "Invalid target type: expected {}",
@@ -210,7 +236,7 @@ impl CredentialsHandle {
     pub async fn resolve_bearer_token<Target: CredentialTarget>(
         &self,
         target: &Target,
-    ) -> Result<Secret<String>, String> {
+    ) -> Result<BearerToken, String> {
         let type_id = TypeId::of::<Target>();
         if let Some(resolver) = self.bearer_resolvers.get(&type_id) {
             resolver.resolve_erased(target).await

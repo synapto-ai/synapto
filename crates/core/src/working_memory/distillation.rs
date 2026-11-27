@@ -149,6 +149,14 @@ impl LLM for EvaluateCondensedPrompt {
     type Output = EvaluateCondensedOutput;
 }
 
+fn is_context_limit_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{:?}", err);
+    msg.contains("token count exceeds")
+        || msg.contains("INVALID_ARGUMENT")
+        || msg.contains("context length")
+        || msg.contains("status: 400")
+}
+
 #[instrument(skip_all, fields(subsystem = "working_memory_distillation"))]
 pub(super) async fn distillation_task(
     mut observer_rx: mpsc::Receiver<ObservedInteraction>,
@@ -242,7 +250,19 @@ pub(super) async fn distillation_task(
                                     .await
                                 {
                                     Ok(res) => res.action == CondensedAction::Remove,
-                                    Err(_) => false,
+                                    Err(e) => {
+                                        if is_context_limit_error(&e) {
+                                            tracing::error!(
+                                                tool_name = %entry.tool_name,
+                                                "Condensed working memory entry exceeded model context limit during evaluation and is being evicted: {:?}",
+                                                e
+                                            );
+                                            true
+                                        } else {
+                                            tracing::warn!("Fallback LLM evaluation failed: {}", e);
+                                            false
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -260,8 +280,17 @@ pub(super) async fn distillation_task(
                         {
                             Ok(res) => res.action == CondensedAction::Remove,
                             Err(e) => {
-                                tracing::warn!("Fallback LLM evaluation failed: {}", e);
-                                false
+                                if is_context_limit_error(&e) {
+                                    tracing::error!(
+                                        tool_name = %entry.tool_name,
+                                        "Condensed working memory entry exceeded model context limit during evaluation and is being evicted: {:?}",
+                                        e
+                                    );
+                                    true
+                                } else {
+                                    tracing::warn!("Fallback LLM evaluation failed: {}", e);
+                                    false
+                                }
                             }
                         }
                     };
@@ -332,7 +361,19 @@ pub(super) async fn distillation_task(
                                     .await
                                 {
                                     Ok(res) => res.action,
-                                    Err(_) => OriginalAction::Keep,
+                                    Err(e) => {
+                                        if is_context_limit_error(&e) {
+                                            tracing::error!(
+                                                tool_name = %entry.tool_name,
+                                                "Original working memory entry exceeded model context limit during evaluation and is being evicted: {:?}",
+                                                e
+                                            );
+                                            OriginalAction::Remove
+                                        } else {
+                                            tracing::warn!("Fallback LLM evaluation failed: {}", e);
+                                            OriginalAction::Keep
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -350,8 +391,17 @@ pub(super) async fn distillation_task(
                         {
                             Ok(res) => res.action,
                             Err(e) => {
-                                tracing::warn!("Fallback LLM evaluation failed: {}", e);
-                                OriginalAction::Keep
+                                if is_context_limit_error(&e) {
+                                    tracing::error!(
+                                        tool_name = %entry.tool_name,
+                                        "Original working memory entry exceeded model context limit during evaluation and is being evicted: {:?}",
+                                        e
+                                    );
+                                    OriginalAction::Remove
+                                } else {
+                                    tracing::warn!("Fallback LLM evaluation failed: {}", e);
+                                    OriginalAction::Keep
+                                }
                             }
                         }
                     };
@@ -388,11 +438,19 @@ pub(super) async fn distillation_task(
                                     });
                                 }
                                 Err(e) => {
-                                    tracing::warn!(
-                                        "Condensation LLM call failed, keeping original: {}",
-                                        e
-                                    );
-                                    updated_entries.push(entry);
+                                    if is_context_limit_error(&e) {
+                                        tracing::error!(
+                                            tool_name = %entry.tool_name,
+                                            "Original working memory entry exceeded model context limit during condensation and is being evicted: {:?}",
+                                            e
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            "Condensation LLM call failed, keeping original: {}",
+                                            e
+                                        );
+                                        updated_entries.push(entry);
+                                    }
                                 }
                             }
                         }

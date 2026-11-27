@@ -303,6 +303,7 @@ pub(super) async fn cognitive_direct_task<P: CognitivePromptProvider>(
 
     loop {
         let mut resolved_tools = None;
+        let mut appended_working_memory_count: usize = 0;
         let mut _cycle_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
 
         if !initial_cognitive_trigger {
@@ -346,6 +347,7 @@ pub(super) async fn cognitive_direct_task<P: CognitivePromptProvider>(
                     }
                     .. if let res = tool_resolved_rx.recv() => {
                         if let Some(batch) = res {
+                            let batch_len = batch.len();
                             for (doc_text, tool_call) in batch {
                                 tracing::debug!(
                                     "Cognitive Direct Task triggered by tool resolution: {}",
@@ -382,6 +384,7 @@ pub(super) async fn cognitive_direct_task<P: CognitivePromptProvider>(
                                     .get_or_insert_with(Vec::new)
                                     .push((tool_call, doc_text));
                             }
+                            appended_working_memory_count += batch_len;
                             // Document results also need the lock to start a cycle
                             run_after_unpaused = true;
                         } else {
@@ -707,6 +710,8 @@ pub(super) async fn cognitive_direct_task<P: CognitivePromptProvider>(
             _ => (vec![], None),
         };
 
+        let turn_failed = generated_text_result.is_err();
+
         process_llm_output(
             new_speech_messages
                 .into_iter()
@@ -721,6 +726,16 @@ pub(super) async fn cognitive_direct_task<P: CognitivePromptProvider>(
             has_resolved_tools,
         )
         .await;
+
+        if turn_failed && appended_working_memory_count > 0 {
+            tracing::warn!(
+                appended_working_memory_count,
+                "Rolling back working memory entries appended during failed tool-resolution turn."
+            );
+            working_memory_store
+                .rollback_tail(appended_working_memory_count)
+                .await;
+        }
 
         if let Some(tool_calls) = interrupted_tool_calls {
             llm_client.execute_tools(request, tool_calls).await;

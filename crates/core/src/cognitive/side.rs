@@ -191,6 +191,7 @@ pub(super) async fn cognitive_side_task<P: CognitivePromptProvider>(
     let mut consecutive_tool_turns: usize = 0;
 
     loop {
+        let mut appended_working_memory_count: usize = 0;
         let (do_process, msg, resolved_tools) = better_tokio_select::tokio_select!(match .. {
             .. if let res = text_rx.recv() => {
                 let Ok(msg) = res else {
@@ -221,6 +222,7 @@ pub(super) async fn cognitive_side_task<P: CognitivePromptProvider>(
                             state: crate::working_memory::WorkingMemoryState::Original,
                         })
                         .await;
+                    appended_working_memory_count += 1;
 
                     // Remove the in-flight tool from memory since it has resolved
                     if let Err(e) = resolve_in_flight_tool_tx
@@ -500,6 +502,7 @@ pub(super) async fn cognitive_side_task<P: CognitivePromptProvider>(
         };
 
         let is_interrupted = interrupted_tool_calls.is_some();
+        let turn_failed = generated_text_result.is_err();
 
         process_llm_output(
             new_messages.clone(),
@@ -512,6 +515,16 @@ pub(super) async fn cognitive_side_task<P: CognitivePromptProvider>(
             has_resolved_tools,
         )
         .await;
+
+        if turn_failed && appended_working_memory_count > 0 {
+            tracing::warn!(
+                appended_working_memory_count,
+                "Rolling back working memory entries appended during failed tool-resolution turn."
+            );
+            working_memory_store
+                .rollback_tail(appended_working_memory_count)
+                .await;
+        }
 
         if let Some(tool_calls) = interrupted_tool_calls {
             llm_client.execute_tools(request, tool_calls).await;
