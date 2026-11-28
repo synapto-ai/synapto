@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -22,6 +23,44 @@ pub struct GoogleLlmConfig {
 
 pub struct GoogleLlmExecutor {
     client: genai::Client,
+    is_vertex: bool,
+}
+
+fn vertex_generate_content_url(
+    project_id: &str,
+    location: &str,
+    model: &genai::ModelIden,
+) -> String {
+    let (_, model_name) = model.model_name.namespace_and_name();
+    if location == "global" {
+        format!(
+            "https://aiplatform.googleapis.com/v1/projects/{}/locations/{}/publishers/google/models/{}:generateContent",
+            project_id, location, model_name
+        )
+    } else {
+        format!(
+            "https://{}-aiplatform.googleapis.com/v1/projects/{}/locations/{}/publishers/google/models/{}:generateContent",
+            location, project_id, location, model_name
+        )
+    }
+}
+
+fn resolve_execution_model<'a>(is_vertex: bool, model: &'a str) -> Result<Cow<'a, str>, String> {
+    if !is_vertex {
+        return Ok(Cow::Borrowed(model));
+    }
+    if let Some((namespace, _)) = model.split_once("::") {
+        if namespace == "gemini_ix" || namespace == "gemini_interactions" {
+            return Err(format!(
+                "Vertex AI ':generateContent' endpoint does not support Interactions namespace '{}' for model '{}'",
+                namespace, model
+            ));
+        }
+        return Ok(Cow::Borrowed(model));
+    }
+    // genai 0.7.4+ maps unnamespaced `gemini-4*` models to `AdapterKind::GeminiIx`
+    // (Interactions API), which is incompatible with the Vertex AI `:generateContent` endpoint.
+    Ok(Cow::Owned(format!("gemini::{}", model)))
 }
 
 impl GoogleLlmExecutor {
@@ -31,8 +70,10 @@ impl GoogleLlmExecutor {
         let gemini_api_key = config.gemini_api_key;
         let creds_handle = credentials.clone();
 
-        let auth_resolver = if let (Some(location), Some(project_id)) = (location, project_id) {
-            AuthResolver::from_resolver_async_fn(
+        let (is_vertex, auth_resolver) = if let (Some(location), Some(project_id)) =
+            (location, project_id)
+        {
+            let resolver = AuthResolver::from_resolver_async_fn(
                 move |model: genai::ModelIden| -> std::pin::Pin<
                     Box<
                         dyn Future<Output = Result<Option<AuthData>, genai::resolver::Error>>
@@ -55,17 +96,7 @@ impl GoogleLlmExecutor {
                             .await
                             .map_err(genai::resolver::Error::Custom)?;
 
-                        let url = if location == "global" {
-                            format!(
-                                "https://aiplatform.googleapis.com/v1/projects/{}/locations/{}/publishers/google/models/{}:generateContent",
-                                project_id, location, model.model_name
-                            )
-                        } else {
-                            format!(
-                                "https://{}-aiplatform.googleapis.com/v1/projects/{}/locations/{}/publishers/google/models/{}:generateContent",
-                                location, project_id, location, model.model_name
-                            )
-                        };
+                        let url = vertex_generate_content_url(&project_id, &location, &model);
 
                         let auth_value = format!("Bearer {}", token.expose_secret());
                         let auth_header = genai::Headers::from(("Authorization", auth_value));
@@ -75,9 +106,10 @@ impl GoogleLlmExecutor {
                         }))
                     })
                 },
-            )
+            );
+            (true, resolver)
         } else if let Some(key) = gemini_api_key {
-            AuthResolver::from_resolver_async_fn(
+            let resolver = AuthResolver::from_resolver_async_fn(
                 move |_model: genai::ModelIden| -> std::pin::Pin<
                     Box<
                         dyn Future<Output = Result<Option<AuthData>, genai::resolver::Error>>
@@ -90,7 +122,8 @@ impl GoogleLlmExecutor {
                         async move { Ok(Some(AuthData::Key(key.expose_secret().to_string()))) },
                     )
                 },
-            )
+            );
+            (false, resolver)
         } else {
             return Err(
                 "GoogleLlm requires either (google_project_id and google_vertex_ai_location) or gemini_api_key"
@@ -104,7 +137,7 @@ impl GoogleLlmExecutor {
             .build()
             .map_err(|e| format!("Failed to build genai client: {:?}", e))?;
 
-        Ok(Self { client })
+        Ok(Self { client, is_vertex })
     }
 }
 
@@ -199,12 +232,17 @@ impl RawLlmExecutor for GoogleLlmExecutor {
             }
         }
 
+        let effective_model = resolve_execution_model(self.is_vertex, model)?;
         let mut retry_count = 0;
 
         let response_obj = loop {
             match self
                 .client
-                .exec_chat(model, chat_req.clone(), Some(&chat_options))
+                .exec_chat(
+                    effective_model.as_ref(),
+                    chat_req.clone(),
+                    Some(&chat_options),
+                )
                 .await
             {
                 Ok(val) => {
@@ -275,5 +313,69 @@ impl LlmProvider for GoogleLlm {
 
     fn raw_llm_executor(&self) -> Arc<dyn RawLlmExecutor> {
         self.executor.clone()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use genai::ModelIden;
+    use genai::adapter::AdapterKind;
+
+    #[test]
+    fn vertex_url_strips_namespace_for_global_location() {
+        let iden = ModelIden::new(AdapterKind::Gemini, "gemini::gemini-4-hydrogen");
+        assert_eq!(
+            vertex_generate_content_url("proj-1", "global", &iden),
+            "https://aiplatform.googleapis.com/v1/projects/proj-1/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent"
+        );
+    }
+
+    #[test]
+    fn vertex_url_strips_namespace_for_regional_location() {
+        let iden = ModelIden::new(AdapterKind::Vertex, "vertex::gemini-4-hydrogen");
+        assert_eq!(
+            vertex_generate_content_url("proj-1", "europe-west1", &iden),
+            "https://europe-west1-aiplatform.googleapis.com/v1/projects/proj-1/locations/europe-west1/publishers/google/models/gemini-4-hydrogen:generateContent"
+        );
+    }
+
+    #[test]
+    fn vertex_mode_routes_unnamespaced_gemini_4_to_gemini_adapter() {
+        let resolved = resolve_execution_model(true, "gemini-4-hydrogen").expect("valid model");
+        assert_eq!(resolved, "gemini::gemini-4-hydrogen");
+        assert_eq!(
+            AdapterKind::from_model(&resolved).expect("adapter kind"),
+            AdapterKind::Gemini
+        );
+    }
+
+    #[test]
+    fn vertex_mode_preserves_explicit_vertex_or_gemini_namespace() {
+        assert_eq!(
+            resolve_execution_model(true, "vertex::gemini-4-hydrogen").expect("valid"),
+            "vertex::gemini-4-hydrogen"
+        );
+        assert_eq!(
+            resolve_execution_model(true, "gemini::gemini-4-hydrogen").expect("valid"),
+            "gemini::gemini-4-hydrogen"
+        );
+    }
+
+    #[test]
+    fn vertex_mode_rejects_gemini_ix_namespace() {
+        assert!(resolve_execution_model(true, "gemini_ix::gemini-4-hydrogen").is_err());
+        assert!(resolve_execution_model(true, "gemini_interactions::gemini-4-hydrogen").is_err());
+    }
+
+    #[test]
+    fn api_key_mode_preserves_model_and_default_genai_routing() {
+        let resolved = resolve_execution_model(false, "gemini-4-hydrogen").expect("valid");
+        assert_eq!(resolved, "gemini-4-hydrogen");
+        assert_eq!(
+            AdapterKind::from_model(&resolved).expect("adapter kind"),
+            AdapterKind::GeminiIx
+        );
     }
 }
